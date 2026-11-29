@@ -19,16 +19,20 @@
     요청 범위 안에 이미 저장된 코스가 ENOUGH(40)개 이상이면 Garmin 검색을 생략하고 저장분만 반환.
     응답은 현재까지 수집된 것만 즉시 반환 → {"courses":[{"id","d","pts":[[lat,lon],...]}],"found","cached","crawling"}
 """
-import io, json, math, os, secrets, sys, threading, traceback
+import io, json, math, os, secrets, sys, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from garminconnect import Garmin
 
+VERSION = "v48"
 HOST, PORT = "127.0.0.1", int(os.environ.get("RR_RELAY_PORT", "8787"))
 ALLOWED_ORIGINS = {"https://hongseonghun.github.io", "null"}  # null = 로컬 파일로 열었을 때
 KEY_FILE = os.path.expanduser("~/.runroute_relay_key")
 TOKENS = os.path.expanduser(os.environ.get("GARMINTOKENS", "~/.garminconnect"))
 RULE_PUBLIC, RULE_PRIVATE = 1, 2
 MAX_BODY = 5 * 1024 * 1024
+
+class UserError(Exception):
+    """사용자에게 그대로 보여 줄 한국어 오류"""
 
 def relay_key():
     if not os.path.exists(KEY_FILE):
@@ -58,7 +62,7 @@ def create_course(name, gpx_text, public=True):
     parsed = g.client.post("connectapi", "/course-service/course/import",
         files={"file": ("runroute.gpx", io.BytesIO(gpx_text.encode()), "application/gpx+xml")}, api=True)
     pts = parsed.get("geoPoints") or []
-    if not pts: raise ValueError("GPX에 좌표가 없습니다")
+    if not pts: raise UserError("GPX에 좌표가 없습니다")
     for p in pts:
         if p.get("elevation") is None: p["elevation"] = 0.0
     lats = [p["latitude"] for p in pts]; lons = [p["longitude"] for p in pts]
@@ -185,18 +189,29 @@ def popular(s, w, n, e, mx=400):
         r = cached(c["courseId"])
         (have if r else todo).append(r or c["courseId"])
     if todo: threading.Thread(target=crawl, args=(g, todo), daemon=True).start()
-    return {"courses": [r for r in have if r.get("pts")], "found": len(runs), "cached": len(have), "crawling": len(todo)}
+    return {"courses": [r for r in have if r.get("pts")], "found": len(runs), "cached": len(have), "crawling": len(todo), "_todo": list(todo)}
 
 # ---- 많이 겹치는 길(인기 구간) 격자 (사용자 지정 2026-10-30: 친구 여부와 상관없이 공개 코스가 많이 겹치는 곳) ----
 CELL = 0.00025          # 약 27m 격자
 HEAT_MIN = 3            # 서로 다른 코스 3개 이상이 지난 칸만 '인기 구간'
-_heat_memo = {}
+_heat_memo, _heat_lock = {}, threading.Lock()
+def _box_count(s, w, n, e):
+    """요청 범위와 겹치는 저장 코스 수(메모리 색인만 봄, 빠름)"""
+    idx_load(); c = 0
+    for (a, b, cc, d) in list(_idx.values()):
+        if not (cc < s or a > n or d < w or b > e): c += 1
+    return c
+def _bucket(c):
+    return c if c < 20 else (c // 5) * 5          # 수집 중 여러 번 불려도 5개 단위로만 다시 계산
 def heat(s, w, n, e):
-    k = (round(s, 3), round(w, 3), round(n, 3), round(e, 3), len(_idx))
-    if k in _heat_memo: return dict(_heat_memo[k])
+    k = (round(s, 3), round(w, 3), round(n, 3), round(e, 3), _bucket(_box_count(s, w, n, e)))
+    with _heat_lock:
+        if k in _heat_memo: return dict(_heat_memo[k])
     r = _heat(s, w, n, e)
-    if len(_heat_memo) > 50: _heat_memo.clear()
-    _heat_memo[k] = r; return dict(r)
+    with _heat_lock:
+        if len(_heat_memo) > 50: _heat_memo.clear()
+        _heat_memo[k] = r
+    return dict(r)
 def _heat(s, w, n, e):
     """요청 범위와 겹치는 저장 코스 전부로 칸별 '서로 다른 코스 수'를 셈 → HEAT_MIN 이상인 칸만 반환"""
     idx_load(); cnt = {}; used = 0
@@ -215,38 +230,154 @@ def _heat(s, w, n, e):
     cells = [[a, b, c] for (a, b), c in cnt.items() if c >= HEAT_MIN]
     return {"cell": CELL, "cells": cells, "courses_used": used, "min": HEAT_MIN}
 
-# ---- 백그라운드 수집: 호치민 전역 공개 러닝 코스를 하루 한 번 천천히 ----
-WARM_AREAS = {"호치민": (10.65, 106.55, 10.90, 106.85)}
-WARM_DAILY_MAX = 1500   # 하루 최대 상세 수집 수(0.5초 간격 → 약 15~25분)
+# ---- /popular?mode=heat 빠른 응답 (v48) ----
+# 저장된 코스로 만든 heat 를 바로 돌려주고, 코스 검색·상세 수집은 백그라운드에서. 저장분이 하나도 없을 때만 최대 HEAT_WAIT 초 기다림.
+HEAT_WAIT = 3.0
+SEARCH_EVERY = 1800     # 같은 범위 재검색 최소 간격(초)
+_search, _search_lock = {}, threading.Lock()   # 범위 키 -> {"running", "t", "found", "todo"}
+def _box_key(s, w, n, e): return "%.3f,%.3f,%.3f,%.3f" % (s, w, n, e)
+def _search_job(key, s, w, n, e):
+    try:
+        res = popular(s, w, n, e, 400)      # 검색 + 미수집분 crawl 스레드 시작(기존 함수 그대로)
+        todo = [c for c in res.get("_todo", [])]
+        with _search_lock: _search[key].update({"found": res.get("found", 0), "todo": todo})
+    except Exception:
+        traceback.print_exc()
+    finally:
+        with _search_lock: _search[key]["running"] = False
+def popular_heat(s, w, n, e):
+    """heat 응답: {cell, cells, courses_used, min, found, cached, crawling}"""
+    warm_note(s, w, n, e)
+    key, now = _box_key(s, w, n, e), time.time()
+    have = len(near_cached(s, w, n, e))
+    th = None
+    with _search_lock:
+        st = _search.get(key)
+        need = have < ENOUGH and (st is None or (not st["running"] and now - st["t"] > SEARCH_EVERY))
+        if need:
+            st = _search[key] = {"running": True, "t": now, "found": (st or {}).get("found", 0), "todo": (st or {}).get("todo", [])}
+            th = threading.Thread(target=_search_job, args=(key, s, w, n, e), daemon=True); th.start()
+    if th is not None and _box_count(s, w, n, e) == 0:
+        th.join(HEAT_WAIT)                   # 처음 보는 지역: 짧게만 기다림
+    h = heat(s, w, n, e)
+    with _search_lock:
+        st = _search.get(key) or {"running": False, "found": 0, "todo": []}
+        pending = sum(1 for cid in st.get("todo", []) if not os.path.exists(os.path.join(CACHE, f"{cid}.json")))
+        running = st.get("running", False)
+    if running: pending = max(pending, 1)
+    h.update({"found": max(st.get("found", 0), have), "cached": _box_count(s, w, n, e), "crawling": pending})
+    return h
+
+# ---- 백그라운드 수집: 고정 지역(호치민) + 최근 21일 동안 앱이 요청한 범위 ----
+WARM_FIXED = {"호치민": (10.65, 106.55, 10.90, 106.85)}
+WARM_FILE = os.path.expanduser("~/.runroute/warm_boxes.json")
+WARM_DAYS, WARM_MAX_AREAS = 21, 6
+WARM_DAILY_MAX = 1500   # 24시간 동안 최대 상세 수집 수(전체 지역 합계, 0.5초 간격)
+WARM_EVERY = 24 * 3600  # 같은 지역 재수집 간격
+_warm_lock = threading.Lock()
+def _warm_read():
+    try:
+        with open(WARM_FILE) as f: d = json.load(f)
+        if not isinstance(d, dict): raise ValueError("format")
+        boxes = d.get("boxes") if isinstance(d.get("boxes"), dict) else {}
+        warmed = d.get("warmed") if isinstance(d.get("warmed"), dict) else {}
+        return {"boxes": boxes, "warmed": warmed}
+    except FileNotFoundError:
+        return {"boxes": {}, "warmed": {}}
+    except Exception:
+        sys.stderr.write("[warm] warm_boxes.json 을 읽지 못해 새로 시작합니다\n"); traceback.print_exc()
+        return {"boxes": {}, "warmed": {}}
+def _warm_write(d):
+    tmp = WARM_FILE + ".tmp"
+    try:
+        with open(tmp, "w") as f: json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, WARM_FILE)
+    except Exception: traceback.print_exc()
+def _warm_prune(d, now):
+    lim = now - WARM_DAYS * 86400
+    d["boxes"] = {k: v for k, v in d["boxes"].items() if isinstance(v, dict) and isinstance(v.get("t"), (int, float)) and v["t"] >= lim
+                  and isinstance(v.get("bbox"), list) and len(v["bbox"]) == 4}
+    d["warmed"] = {k: t for k, t in d["warmed"].items() if isinstance(t, (int, float)) and t >= now - 2 * WARM_EVERY}
+    return d
+def warm_note(s, w, n, e):
+    """요청 범위를 앱 격자(0.01°)로 넓혀 기록. 같은 범위는 1시간에 한 번만 파일에 씀"""
+    import time
+    q = lambda v, f: f(round(v * 100, 6)) / 100     # 부동소수점 오차(37.52*100=3752.0000000000005) 보정
+    bb = [q(s, math.floor), q(w, math.floor), q(n, math.ceil), q(e, math.ceil)]
+    key, now = "%.2f,%.2f,%.2f,%.2f" % tuple(bb), time.time()
+    with _warm_lock:
+        d = _warm_prune(_warm_read(), now)
+        old = d["boxes"].get(key)
+        if old and now - old["t"] < 3600: return
+        d["boxes"][key] = {"bbox": bb, "t": now}
+        _warm_write(d)
+def _overlap(a, b): return not (a[2] < b[0] or a[0] > b[2] or a[3] < b[1] or a[1] > b[3])
+def warm_areas(now=None):
+    """[(이름, (s,w,n,e))] — 최근 요청 범위(겹치면 합침, 고정 지역 안이면 생략, 최근 것부터) + 고정 지역, 합계 최대 6곳"""
+    import time
+    now = now or time.time()
+    with _warm_lock: d = _warm_prune(_warm_read(), now)
+    rec = sorted(d["boxes"].values(), key=lambda v: -v["t"])
+    merged = []
+    for v in rec:
+        b = list(v["bbox"])
+        if any(f[0] <= b[0] and f[1] <= b[1] and f[2] >= b[2] and f[3] >= b[3] for f in WARM_FIXED.values()): continue
+        grown = True
+        while grown:
+            grown = False
+            for m in merged:
+                if _overlap(m, b):
+                    nb = [min(m[0], b[0]), min(m[1], b[1]), max(m[2], b[2]), max(m[3], b[3])]
+                    merged.remove(m); b = nb; grown = True; break
+        merged.append(b)
+    fixed = [(k, tuple(v)) for k, v in WARM_FIXED.items()]
+    out = [("%.2f,%.2f 주변" % ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), tuple(b)) for b in merged[:max(0, WARM_MAX_AREAS - len(fixed))]]
+    return out + fixed     # 최근 요청 지역(지금 있는 곳)이 하루 수집 한도를 먼저 씀
+_warm_done = []   # 최근 24시간 상세 수집 시각(전체 지역 합계 상한)
+def warm_once(g, mine, now=None):
+    """수집할 차례인 지역을 한 번 훑음. 반환: 이번에 받은 상세 수"""
+    import time
+    now = now or time.time(); got = 0
+    with _warm_lock: d = _warm_prune(_warm_read(), now)
+    for name, bb in warm_areas(now):
+        k = "%.2f,%.2f,%.2f,%.2f" % bb
+        if now - d["warmed"].get(k, 0) < WARM_EVERY: continue
+        while _warm_done and now - _warm_done[0] > 86400: _warm_done.pop(0)
+        budget = WARM_DAILY_MAX - len(_warm_done)
+        if budget <= 0: break
+        found = {}
+        def rec(s_, w_, n_, e_, dep=0, calls=[0]):
+            if calls[0] >= 800: return
+            calls[0] += 1
+            r = g.client.connectapi("/course-service/course/search", params={"south": s_, "west": w_, "north": n_, "east": e_})
+            L = r.get("courseSummaryDTOs") or []
+            for c in L: found[c["courseId"]] = c
+            time.sleep(WARM_SEARCH_PAUSE)
+            if (r.get("totalSearchHits") or 0) > len(L) and dep < 9:
+                ms, mw = (s_ + n_) / 2, (w_ + e_) / 2
+                for b2 in ((s_, w_, ms, mw), (s_, mw, ms, e_), (ms, w_, n_, mw), (ms, mw, n_, e_)): rec(*b2, dep=dep + 1, calls=calls)
+        try: rec(*bb, calls=[0])
+        except Exception: traceback.print_exc(); continue
+        todo = [c["courseId"] for c in sorted(found.values(), key=lambda c: -(c.get("updatedDate") or 0))
+                if (c.get("activityType") or {}).get("typeKey") in RUN_TYPES and c["courseId"] not in mine
+                and (c.get("distanceInMeters") or 0) <= 60000 and cached(c["courseId"]) is None][:budget]
+        sys.stderr.write(f"[warm] {name}: 검색 {len(found)}개, 새로 받을 러닝 코스 {len(todo)}개\n")
+        for cid in todo:
+            try: fetch_detail(g, cid); got += 1
+            except Exception: traceback.print_exc()
+            _warm_done.append(time.time()); time.sleep(WARM_DETAIL_PAUSE)
+        with _warm_lock:
+            d2 = _warm_prune(_warm_read(), time.time()); d2["warmed"][k] = time.time(); _warm_write(d2)
+    return got
+WARM_SEARCH_PAUSE, WARM_DETAIL_PAUSE, WARM_TICK = 0.2, 0.5, 600
 def warm_loop():
     import time
     time.sleep(60)
     while True:
         try:
-            g = garmin(); mine = my_course_ids(g)
-            for name, bb in WARM_AREAS.items():
-                found = {}
-                def rec(s_, w_, n_, e_, d=0, calls=[0]):
-                    if calls[0] >= 800: return
-                    calls[0] += 1
-                    r = g.client.connectapi("/course-service/course/search", params={"south": s_, "west": w_, "north": n_, "east": e_})
-                    L = r.get("courseSummaryDTOs") or []
-                    for c in L: found[c["courseId"]] = c
-                    time.sleep(0.2)
-                    if (r.get("totalSearchHits") or 0) > len(L) and d < 9:
-                        ms, mw = (s_+n_)/2, (w_+e_)/2
-                        for b2 in ((s_, w_, ms, mw), (s_, mw, ms, e_), (ms, w_, n_, mw), (ms, mw, n_, e_)): rec(*b2, d=d+1, calls=calls)
-                rec(*bb)
-                todo = [c["courseId"] for c in sorted(found.values(), key=lambda c: -(c.get("updatedDate") or 0))
-                        if (c.get("activityType") or {}).get("typeKey") in RUN_TYPES and c["courseId"] not in mine
-                        and (c.get("distanceInMeters") or 0) <= 60000 and cached(c["courseId"]) is None][:WARM_DAILY_MAX]
-                sys.stderr.write(f"[warm] {name}: 검색 {len(found)}개, 새로 받을 러닝 코스 {len(todo)}개\n")
-                for cid in todo:
-                    try: fetch_detail(g, cid)
-                    except Exception: traceback.print_exc()
-                    time.sleep(0.5)
+            g = garmin(); warm_once(g, my_course_ids(g))
         except Exception: traceback.print_exc()
-        time.sleep(24 * 3600)
+        time.sleep(WARM_TICK)   # 10분마다 확인 — 새로 요청된 지역은 하루를 기다리지 않음
 
 # ---- Garmin 코스 만들기 경로 엔진 (사용자 지정 2026-10-31) ----
 # Garmin Connect 웹 코스 만들기가 쓰는 내부 API(공개 문서 아님, 웹 번들 5.30.1.6에서 확인):
@@ -396,6 +527,9 @@ def maps_ensure(lat, lon):
     threading.Thread(target=job, daemon=True).start()
     return {"started": name}
 
+BAD_REQ = "요청 값이 올바르지 않습니다"
+NOT_FOUND = "없는 주소입니다"
+
 class H(BaseHTTPRequestHandler):
     def cors(self):
         o = self.headers.get("Origin")
@@ -417,7 +551,7 @@ class H(BaseHTTPRequestHandler):
         self.reply(401, {"error": "중계 키가 맞지 않습니다"}); return False
     def send_map_file(self, fn, head=False):
         fp = os.path.join(MAPS, os.path.basename(fn))
-        if not fn.endswith(".pmtiles") or not os.path.exists(fp): return self.reply(404, {"error": "no map"})
+        if not fn.endswith(".pmtiles") or not os.path.exists(fp): return self.reply(404, {"error": "지도 파일이 없습니다"})
         size = os.path.getsize(fp); etag = f'"{int(os.path.getmtime(fp))}-{size}"'
         rng = self.headers.get("Range"); start, end = 0, size - 1; code = 200
         if rng and rng.startswith("bytes="):
@@ -445,7 +579,7 @@ class H(BaseHTTPRequestHandler):
             from urllib.parse import urlparse, parse_qs
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             try: return self.reply(200, maps_ensure(float(q["lat"]), float(q["lon"])))
-            except Exception as ex: return self.reply(400, {"error": str(ex)})
+            except Exception: traceback.print_exc(); return self.reply(400, {"error": BAD_REQ})
         if p0 == "/garmin/roundtrip":
             if not self.authed(): return
             from urllib.parse import urlparse, parse_qs
@@ -453,13 +587,13 @@ class H(BaseHTTPRequestHandler):
             try:
                 d = q.get("dir", "NORTH"); d = d if d in GDIRS else "NORTH"
                 return self.reply(200, g_roundtrip(float(q["lat"]), float(q["lon"]), float(q["dist"]), d, q.get("avoid", "1") == "1"))
-            except Exception as ex: traceback.print_exc(); return self.reply(502, {"error": f"Garmin 자동 왕복 실패: {ex}"})
+            except Exception: traceback.print_exc(); return self.reply(502, {"error": "Garmin 자동 왕복 경로를 받지 못했습니다. 잠시 후 다시 시도해 주세요."})
         if p0 == "/mine/runs":
             if not self.authed(): return
             from urllib.parse import urlparse, parse_qs
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             try: return self.reply(200, mine_runs(float(q["lat"]), float(q["lon"]), float(q.get("r", 1500)), float(q.get("rmax", 3000))))
-            except Exception as ex: return self.reply(400, {"error": str(ex)})
+            except Exception: traceback.print_exc(); return self.reply(400, {"error": BAD_REQ})
         if p0 == "/mine":
             if not self.authed(): return
             from urllib.parse import urlparse, parse_qs
@@ -468,11 +602,11 @@ class H(BaseHTTPRequestHandler):
                 s_, w_, n_, e_ = (float(q[k]) for k in ("s", "w", "n", "e"))
                 if not (0 < n_ - s_ <= 0.3 and 0 < e_ - w_ <= 0.3): return self.reply(400, {"error": "범위가 너무 큽니다"})
                 return self.reply(200, mine_heat(s_, w_, n_, e_))
-            except Exception as ex: return self.reply(400, {"error": str(ex)})
+            except Exception: traceback.print_exc(); return self.reply(400, {"error": BAD_REQ})
         if self.path.rstrip("/") in ("", "/health"):
             if not self.authed(): return
-            try: self.reply(200, {"ok": True, "garmin": garmin().get_full_name()})
-            except Exception as e: self.reply(502, {"error": f"Garmin 로그인 실패: {e}"})
+            try: self.reply(200, {"ok": True, "garmin": garmin().get_full_name(), "version": VERSION})
+            except Exception: traceback.print_exc(); self.reply(502, {"error": "Garmin 로그인에 실패했습니다. Mac에서 Garmin 로그인(토큰)을 다시 확인해 주세요."})
         elif self.path.startswith("/popular"):
             if not self.authed(): return
             from urllib.parse import urlparse, parse_qs
@@ -480,14 +614,14 @@ class H(BaseHTTPRequestHandler):
             try:
                 s_, w_, n_, e_ = (float(q[k]) for k in ("s", "w", "n", "e"))
                 if not (0 < n_ - s_ <= 0.3 and 0 < e_ - w_ <= 0.3): return self.reply(400, {"error": "범위가 너무 큽니다(0.3° 이하)"})
-                res = popular(s_, w_, n_, e_, min(int(q.get("max", 400)), 600))
-                if q.get("mode") == "heat":   # 많이 겹치는 칸만(가벼움)
-                    h = heat(s_, w_, n_, e_); h.update({k: res[k] for k in ("found", "cached", "crawling")}); res = h
+                if q.get("mode") == "heat":   # 많이 겹치는 칸만: 저장분으로 바로 응답, 검색·수집은 백그라운드
+                    return self.reply(200, popular_heat(s_, w_, n_, e_))
+                res = popular(s_, w_, n_, e_, min(int(q.get("max", 400)), 600)); res.pop("_todo", None)
                 self.reply(200, res)
-            except KeyError: self.reply(400, {"error": "s,w,n,e 필요"})
-            except Exception as ex:
-                traceback.print_exc(); self.reply(502, {"error": f"Garmin 코스 검색 실패: {ex}"})
-        else: self.reply(404, {"error": "not found"})
+            except (KeyError, ValueError): traceback.print_exc(); self.reply(400, {"error": "범위(s, w, n, e) 값이 필요합니다"})
+            except Exception:
+                traceback.print_exc(); self.reply(502, {"error": "Garmin 코스 검색에 실패했습니다. 잠시 후 다시 시도해 주세요."})
+        else: self.reply(404, {"error": NOT_FOUND})
     def do_POST(self):
         if self.path.split("?")[0].rstrip("/") == "/garmin/route":
             if not self.authed(): return
@@ -496,8 +630,8 @@ class H(BaseHTTPRequestHandler):
             try:
                 req = json.loads(self.rfile.read(n)); pts = req["pts"][:80]
                 return self.reply(200, g_route(pts, bool(req.get("avoid", True))))
-            except Exception as ex: traceback.print_exc(); return self.reply(502, {"error": f"Garmin 경로 연결 실패: {ex}"})
-        if self.path.rstrip("/") != "/course": return self.reply(404, {"error": "not found"})
+            except Exception: traceback.print_exc(); return self.reply(502, {"error": "Garmin 경로 연결에 실패했습니다. 잠시 후 다시 시도해 주세요."})
+        if self.path.rstrip("/") != "/course": return self.reply(404, {"error": NOT_FOUND})
         if not self.authed(): return
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0 or n > MAX_BODY: return self.reply(413, {"error": "요청 크기 오류"})
@@ -505,8 +639,10 @@ class H(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(n))
             res = create_course(str(req.get("name") or "RunRoute"), str(req["gpx"]), bool(req.get("public", True)))
             self.reply(200, res)
-        except Exception as e:
-            traceback.print_exc(); self.reply(502, {"error": f"Garmin 등록 실패: {e}"})
+        except UserError as e:
+            traceback.print_exc(); self.reply(502, {"error": "Garmin 등록에 실패했습니다: " + str(e)})
+        except Exception:
+            traceback.print_exc(); self.reply(502, {"error": "Garmin 코스 등록에 실패했습니다. 잠시 후 다시 시도해 주세요."})
     def log_message(self, fmt, *a): sys.stderr.write("[relay] " + fmt % a + "\n")
 
 if __name__ == "__main__":

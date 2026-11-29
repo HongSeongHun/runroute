@@ -279,6 +279,8 @@ if(["engine","osrmBase","cut","ghKey","v"].some(k=>k in S)){["engine","osrmBase"
 /* ---------- 지역 자료(호치민 전용 데이터는 region-hcmc.js 로 분리, 호치민 안에서만 불러옴) ---------- */
 const HCMC_BBOX=[10.65,106.55,10.90,106.85];
 let BLOCKS=[],RUN_ZONES=[],PREF_SEED=[],PREF_PRIO=[],COMP_NAME_RX=null,REGION=null,regionP=null;
+/* 지역 파일은 필요할 때만: ① 호치민 안 출발지 ② 호치민 안에서 맵 그리기 ③ 첫 위치 확인이 끝난 뒤 좋아하는 길 표시·그리기 중 지도 중심이 호치민 */
+var geoSettled=false;
 function inHCMC(p){return !!p&&p[0]>=HCMC_BBOX[0]&&p[0]<=HCMC_BBOX[2]&&p[1]>=HCMC_BBOX[1]&&p[1]<=HCMC_BBOX[3];}
 function applyRegion(R){if(!R)return;REGION=R;BLOCKS=R.BLOCKS||[];RUN_ZONES=R.RUN_ZONES||[];PREF_SEED=R.PREF_SEED||[];PREF_PRIO=R.PREF_PRIO||[];
   COMP_NAME_RX=R.COMP_NAME?new RegExp(R.COMP_NAME,"i"):null;blockGeo.c=null;GRAPH=null;   /* 공사 구간·단지 이름 규칙이 바뀌므로 도로망은 다시 만듦 */
@@ -1204,6 +1206,7 @@ function setPoint(which,ll,label){
   else{if(mB)mB.setLatLng(ll);else mB=L.marker(ll,{icon:pin("b"),draggable:true}).addTo(map).on("dragend",e=>setPoint("B",[e.target.getLatLng().lat,e.target.getLatLng().lng]));}
   $("#c"+which).textContent=(label?label+" · ":"")+ll[0].toFixed(5)+", "+ll[1].toFixed(5);
   save("pt"+which,ll);
+  if(which==="A"&&geoSettled&&inHCMC(ll))ensureRegion(ll);
 }
 /* map picker: which point the next tap sets */
 let pick="A";
@@ -1230,8 +1233,8 @@ let meDot=null,meLL=null;
 const FAR_START=3000;
 function mapToast(msg,ms=3500){let t=document.getElementById("mapToast");if(!t){t=document.createElement("div");t.id="mapToast";t.setAttribute("role","status");document.getElementById("map").appendChild(t);}
   t.textContent=msg;t.hidden=false;clearTimeout(mapToast.tm);if(ms)mapToast.tm=setTimeout(()=>{t.hidden=true;},ms);}
-function locate(thenSetStart,quiet){
-  if(!navigator.geolocation){const m="이 브라우저는 위치 기능을 지원하지 않습니다. 지도를 탭해 지정해 주세요.";status(m,true);mapToast(m,6000);return;}
+function locate(thenSetStart,quiet,done){
+  if(!navigator.geolocation){const m="이 브라우저는 위치 기능을 지원하지 않습니다. 지도를 탭해 지정해 주세요.";status(m,true);mapToast(m,6000);if(done)done();return;}
   if(!quiet)mapToast("현재 위치 찾는 중…",0);
   const ok=p=>{meLL=[p.coords.latitude,p.coords.longitude];
     if(meDot)meDot.setLatLng(meLL);else meDot=L.circleMarker(meLL,{radius:7,color:"#fff",weight:2,fillColor:"#1a73e8",fillOpacity:1}).addTo(map);
@@ -1239,9 +1242,10 @@ function locate(thenSetStart,quiet){
     const far=state.A&&hav(state.A,meLL)>FAR_START;
     if(thenSetStart||!state.A||far){setPoint("A",meLL,"현재 위치");if(state.mode==="a2b")setPick("B");
       if(far)mapToast("출발지가 현재 위치에서 멀어 현재 위치로 바꿨습니다.",4000);else if(!quiet)mapToast("현재 위치를 출발지로 정했습니다.",2500);}
-    else if(!quiet)mapToast("현재 위치로 이동했습니다.",2000);};
+    else if(!quiet)mapToast("현재 위치로 이동했습니다.",2000);
+    if(done)done();};
   const fail=e=>{const m=e&&e.code===1?"위치 권한이 꺼져 있습니다. iPhone 설정 → 개인정보 보호 및 보안 → 위치 서비스에서 사용하는 브라우저(Safari 등)를 '앱을 사용하는 동안'으로 바꾼 뒤 다시 눌러 주세요."
-      :"현재 위치를 확인하지 못했습니다. 잠시 후 다시 누르거나 지도를 탭해 출발지를 지정해 주세요.";status(m,true);if(!quiet||(e&&e.code===1))mapToast(m,7000);};
+      :"현재 위치를 확인하지 못했습니다. 잠시 후 다시 누르거나 지도를 탭해 출발지를 지정해 주세요.";status(m,true);if(!quiet||(e&&e.code===1))mapToast(m,7000);if(done)done();};
   navigator.geolocation.getCurrentPosition(ok,e=>{if(e&&e.code===3)navigator.geolocation.getCurrentPosition(ok,fail,{enableHighAccuracy:false,timeout:10000,maximumAge:120000});else fail(e);},
     {enableHighAccuracy:true,timeout:10000,maximumAge:30000});
 }
@@ -1676,11 +1680,11 @@ $("#gsend").onclick=async()=>{const v=$("#glink").value;if(v&&navigator.share){t
   /* 설정 링크 통째로 붙여넣기 허용(홈 화면 앱용): …#rr-relay=…&rr-key=… */
   if(v.includes("rr-key=")){const h=new URLSearchParams(v.slice(v.indexOf("#")+1));if(h.get("rr-relay")&&h.get("rr-key")){S.relayUrl=h.get("rr-relay");S.relayKey=h.get("rr-key");save("settings",S);$("#relayUrl").value=S.relayUrl;$("#relayKey").value=S.relayKey;status("Garmin 중계 설정을 저장했습니다.");return;}}
   S[k]=v;save("settings",S);});});
-$("#prefDraw").onclick=()=>setPrefDraw(!prefDrawing);
+$("#prefDraw").onclick=()=>{setPrefDraw(!prefDrawing);regionForDisplay();};
 $("#prefUndo").onclick=()=>{const st=prefState();(st.strokes||[]).pop();save("pref",st);renderPref();};
 $("#prefClear").onclick=()=>{const st=prefState();if(!(st.strokes||[]).length)return;st.strokes=[];save("pref",st);renderPref();};
 $("#prefSeed").onchange=e=>{const st=prefState();st.seed=e.target.checked;save("pref",st);renderPref();};
-$("#prefShow").checked=load("prefShow",false);$("#prefShow").onchange=e=>{save("prefShow",e.target.checked);renderPref();};
+$("#prefShow").checked=load("prefShow",false);$("#prefShow").onchange=e=>{save("prefShow",e.target.checked);renderPref();regionForDisplay();};
 renderPref();
 /* 설정 링크: …/runroute/#rr-relay=<주소>&rr-key=<키> → 저장 후 주소창에서 즉시 제거 */
 (()=>{const h=new URLSearchParams(location.hash.slice(1));if(h.has("rr-relay")&&h.has("rr-key")){S.relayUrl=h.get("rr-relay");S.relayKey=h.get("rr-key");save("settings",S);
@@ -1705,9 +1709,11 @@ const lm0=load("mode","loop"),lm=["loop","outback","a2b"].includes(lm0)?lm0:"loo
 document.querySelector('#mode button[data-mode="'+lm+'"]').click();
 const pA=load("ptA",null),pB=load("ptB",null);if(pA)setPoint("A",pA);if(pB)setPoint("B",pB);renderVia();
 if(mB&&state.mode!=="a2b")mB.remove();
-locate(false,true);
-{const c=map.getCenter();ensureRegion(state.A||[c.lat,c.lng]);}
-map.on("moveend",()=>{const c=map.getCenter();ensureRegion([c.lat,c.lng]);});
+function regionForDisplay(){if(!geoSettled)return;const c=map.getCenter();
+  if(state.A&&inHCMC(state.A))ensureRegion(state.A);else if(($("#prefShow").checked||prefDrawing)&&inHCMC([c.lat,c.lng]))ensureRegion([c.lat,c.lng]);}
+const geoDone=()=>{if(geoSettled)return;geoSettled=true;regionForDisplay();};
+locate(false,true,geoDone);setTimeout(geoDone,25000);   /* 위치 응답이 끝내 없을 때 대비 */
+map.on("moveend",regionForDisplay);
 /* 도로망 캐시 정리: 이전 이름의 캐시와 7일 지난 항목 삭제 */
 (async()=>{try{for(const k of await caches.keys())if(/^rr-osm-/.test(k)&&k!==OSM_CACHE)await caches.delete(k);
   const c=await caches.open(OSM_CACHE);for(const rq of await c.keys()){const h=await c.match(rq);if(!h||Date.now()-(+h.headers.get("x-rr-time")||0)>OSM_TTL)await c.delete(rq);}}catch(e){}})();
