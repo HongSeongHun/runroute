@@ -495,3 +495,9 @@ cat ~/.runroute_relay_key | pbcopy                                 # 키 복사(
 - 안내를 지도 위 말풍선으로 표시(찾는 중 / 이동함 / 출발지 바꿈 / 권한 꺼짐 안내). 메뉴가 스크롤돼 있어도 보임.
 - 정밀 위치가 10초 안에 안 잡히면 일반 정밀도로 한 번 더 시도.
 - 백업: index.v44.html.
+
+## v46 변경 (2026-11-29) — 진행률 창 잘림 수정
+- 원인: v43에서 메뉴를 별도 스크롤 영역(.sheet, -webkit-overflow-scrolling:touch)으로 바꾼 뒤, 그 안에 있던 진행률 창(#prog, position:fixed)이 iPhone에서 메뉴 영역 안에 잘려 보임.
+- 조치: 앱 시작 시 진행률 창을 body 바로 아래로 옮겨 화면 전체 위에 표시. -webkit-overflow-scrolling 제거.
+- 테스트(iPhone 13 크기, 메뉴 스크롤 상태): 진행률 창이 화면 전체(664px)를 덮고 상자가 화면 가운데(208~456px)에 표시.
+- 백업: index.v45.html.

@@ -32,7 +32,7 @@ body{background:var(--bg);color:var(--fg);font:15px/1.5 var(--f-body)}
 #mapToast{position:absolute;left:50%;top:64px;transform:translateX(-50%);z-index:1000;max-width:86%;background:rgba(20,24,32,.88);color:#fff;font-size:13px;line-height:1.45;padding:8px 12px;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,.3);pointer-events:none;text-align:center}
 #map{flex:0 0 auto;height:60vh;height:clamp(300px,60dvh,calc(100dvh - 140px));background:var(--line);transition:height .2s ease}
 .app.mapBig #map{height:clamp(300px,82dvh,calc(100dvh - 90px))}
-.sheet{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;background:var(--panel);border-top:1px solid var(--line);
+.sheet{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;background:var(--panel);border-top:1px solid var(--line);
   padding-block:14px calc(14px + env(safe-area-inset-bottom,0px));
   padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));
   display:flex;flex-direction:column;gap:14px}
@@ -1695,6 +1695,8 @@ async function relayCheck(force){if(!force&&RELAY_CHK&&Date.now()-RELAY_CHK.t<60
   return RELAY_CHK=r;}
 const PROG={v:0,t:null,n:0};
 const PROG_TIPS=["같은 길을 두 번 지나면 선 하나로 합쳐 그립니다.","공원 안 길과 아파트 단지 안 길은 맵에 넣지 않습니다.","큰길은 건널목에서만 건너고, 건넜다 다시 건너는 길은 피합니다.","모자란 거리는 도착 지점에서 곧은 흰 도로로 채웁니다.","Garmin 공개 코스가 많이 겹치는 길을 우대합니다."];
+/* 진행률 창은 메뉴(스크롤 영역) 안에 있으면 iPhone에서 메뉴 영역에 잘려 보임 → 화면 전체 위(body 바로 아래)로 옮김 (2026-11-29) */
+(()=>{const o=document.getElementById("prog");if(o&&o.parentElement!==document.body)document.body.appendChild(o);})();
 function progShow(on){const o=$("#prog");if(!o)return;if(on){PROG.v=0;PROG.n=0;o.hidden=false;progSet(1,"준비 중…");$("#progTip").textContent="💡 "+PROG_TIPS[Math.floor(Math.random()*PROG_TIPS.length)];
     clearInterval(PROG.t);PROG.t=setInterval(()=>{if(PROG.v<95)progSet(PROG.v+(96-PROG.v)*0.015);},400);}
   else{clearInterval(PROG.t);progSet(100,"완료");setTimeout(()=>{o.hidden=true;},350);}}
